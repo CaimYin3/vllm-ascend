@@ -511,7 +511,7 @@ class RecurrentConfig:
     """Execution options for recurrent attention."""
 
     enable_contiguous_pcp_rows: bool = False
-    """Keep locally sharded token rows in request order between recurrent layers."""
+    """Restore request order inside packed GDN preparation while preserving PCP ownership."""
 
 
 @config

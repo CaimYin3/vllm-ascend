@@ -121,9 +121,12 @@ def can_use_contiguous_pcp_rows(metadata) -> bool:
     return (
         metadata is not None
         and getattr(metadata, "pcp_scatter_idx", None) is not None
+        and getattr(metadata, "pcp_restore_idx", None) is not None
+        and getattr(metadata, "pcp_local_idx", None) is not None
         and metadata.num_prefills == 1
         and metadata.num_decodes == 0
         and metadata.num_spec_decodes == 0
+        and metadata.num_actual_tokens > 0
         and metadata.num_actual_tokens == metadata.pcp_restore_idx.numel()
         and metadata.num_actual_tokens == metadata.pcp_scatter_idx.numel()
         and metadata.num_actual_tokens == 2 * metadata.pcp_local_idx.numel()

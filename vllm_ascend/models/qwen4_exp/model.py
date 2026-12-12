@@ -48,7 +48,6 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
-from .pcp_contiguous import configure_contiguous_pcp_rows
 from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
@@ -150,20 +149,22 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
+            # Only the packed GDN projections change layout. The HC and MoE
+            # shards stay in PCP order, even at PLE, DeepStack and PP boundaries.
+            fuse_pcp_restore = (
+                parallel.prefill_context_parallel_size == 2
+                and parallel.tensor_parallel_size == 2
+                and vllm_config.model_config.enforce_eager
+                and not parallel.use_ubatching
+                and vllm_config.lora_config is None
+                and get_ascend_config().recurrent_config.enable_contiguous_pcp_rows
+            )
             for layer in model_layers:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
-        if (
-            get_ascend_config().recurrent_config.enable_contiguous_pcp_rows
-            and parallel.prefill_context_parallel_size == 2
-            and parallel.tensor_parallel_size == 2
-            and vllm_config.model_config.enforce_eager
-            and not parallel.use_ubatching
-            and vllm_config.lora_config is None
-        ):
-            vision_config = getattr(vllm_config.model_config.hf_config, "vision_config", None)
-            deepstack_layers = len(getattr(vision_config, "deepstack_visual_indexes", ()) or ())
-            configure_contiguous_pcp_rows(model_layers, deepstack_layers)
+                    layer.linear_attn.fuse_pcp_restore = (
+                        fuse_pcp_restore and layer.use_hc_sequence_parallel and layer.use_sequence_parallel
+                    )
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.

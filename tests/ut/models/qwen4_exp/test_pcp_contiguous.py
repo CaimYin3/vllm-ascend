@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp import pcp_contiguous
+from vllm_ascend.attention import gdn
 from vllm_ascend.ops.recurrent_pcp import can_use_contiguous_pcp_rows
 
 
@@ -19,6 +20,10 @@ from vllm_ascend.ops.recurrent_pcp import can_use_contiguous_pcp_rows
         ({"num_decodes": 1}, False),
         ({"num_spec_decodes": 1}, False),
         ({"pcp_local_idx": torch.empty(8)}, False),
+        ({"pcp_restore_idx": None}, False),
+        ({"pcp_scatter_idx": None}, False),
+        ({"pcp_scatter_idx": torch.empty(12)}, False),
+        ({"pcp_local_idx": None}, False),
     ],
 )
 def test_contiguous_rows_require_one_unpadded_prefill(overrides, eligible):
@@ -35,33 +40,71 @@ def test_contiguous_rows_require_one_unpadded_prefill(overrides, eligible):
 
 
 @pytest.mark.parametrize(
-    ("to_contiguous", "source_ranks", "dest_ranks"),
-    [(True, (0, 2, 3, 1), (0, 3, 1, 2)), (False, (0, 3, 1, 2), (0, 2, 3, 1))],
+    "enabled, num_prefills, local_rows, fused",
+    [(True, 1, 4, True), (False, 1, 4, False), (True, 2, 4, False), (True, 1, 5, False)],
 )
-def test_exchange_keeps_hc_tuple_aligned(monkeypatch, to_contiguous, source_ranks, dest_ranks):
-    local_group = SimpleNamespace(rank_in_group=0, world_size=4, device_group=object())
-    monkeypatch.setattr(pcp_contiguous, "get_head_parallel_group", lambda: local_group)
-    states = [
-        (torch.full((3, 5), rank, dtype=torch.bfloat16), None, torch.full((3, 1), rank, dtype=torch.float32))
-        for rank in range(4)
-    ]
-    packed = [
-        torch.cat([gate.view(torch.uint8).flatten(), hidden.view(torch.uint8).flatten()]) for hidden, _, gate in states
-    ]
+def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, local_rows, fused):
+    # A, D, B, C in rank order. The inverse permutation differs from the forward one.
+    scatter = torch.tensor([0, 1, 6, 7, 2, 3, 4, 5])
+    restore = scatter.argsort()
+    logical = torch.arange(8 * 8, dtype=torch.float32).reshape(8, 8)
+    physical = logical[scatter]
+    metadata = SimpleNamespace(
+        num_prefills=num_prefills,
+        num_decodes=0,
+        num_spec_decodes=0,
+        num_actual_tokens=8,
+        pcp_local_idx=scatter[:4],
+        pcp_restore_idx=restore,
+        pcp_scatter_idx=scatter,
+        pcp_scatter_mask=torch.ones_like(scatter, dtype=torch.bool),
+    )
+    group = SimpleNamespace(world_size=2, all_gather=Mock(return_value=physical))
+    regular_gather = Mock(return_value=logical)
+    out_proj = Mock(pcp_group=group, can_reduce_scatter_rows=Mock(return_value=True))
+    out_proj.side_effect = lambda x, input_is_scatter_ordered: (x.chunk(4)[1], None)
+    layer = SimpleNamespace(
+        prefix="gdn",
+        fuse_pcp_restore=enabled,
+        gqa_interleaved_layout=False,
+        num_v_heads=4,
+        tp_size=4,
+        head_v_dim=2,
+        key_dim=8,
+        value_dim=8,
+        in_proj_qkvz=lambda x: (x, None),
+        in_proj_ba=lambda x: (x[:, :2], None),
+        out_proj=out_proj,
+    )
+    context = SimpleNamespace(attn_metadata={"gdn": metadata}, no_compile_layers={"gdn": layer})
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
+    # Run the projections serially on CPU, without NPU streams.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", regular_gather)
+    monkeypatch.setattr(
+        torch.ops.vllm,
+        "qwen_gdn_packed_attention_core_norm_scatter_with_output",
+        gdn.qwen_gdn_packed_attention_core_norm_scatter_with_output,
+    )
 
-    def exchange(recv, send, output_split_sizes, input_split_sizes, group):
-        rank = local_group.rank_in_group
-        assert group is local_group.device_group
-        assert input_split_sizes[dest_ranks[rank]] == sum(input_split_sizes) == send.numel()
-        assert output_split_sizes[source_ranks[rank]] == sum(output_split_sizes) == recv.numel()
-        torch.testing.assert_close(send, packed[rank])
-        recv.copy_(packed[source_ranks[rank]])
+    def prepare(qkvz, ba, width, heads, dim, *, core_attn_out, restore_idx):
+        assert restore_idx is (restore if fused else None)
+        rows = restore_idx if fused else slice(None)
+        return qkvz[rows, :width], qkvz[:, width:].view(8, heads, dim), ba[rows, :1], ba[rows, 1:], core_attn_out
 
-    monkeypatch.setattr(pcp_contiguous.dist, "all_to_all_single", exchange)
-    for rank in range(4):
-        local_group.rank_in_group = rank
-        hidden, pending, gate = pcp_contiguous._exchange_hc(states[rank], to_contiguous=to_contiguous)
-        expected_hidden, _, expected_gate = states[source_ranks[rank]]
-        assert pending is None and hidden.is_contiguous() and gate.is_contiguous()
-        torch.testing.assert_close(hidden, expected_hidden)
-        torch.testing.assert_close(gate, expected_gate)
+    def core(qkv, b, a, out, *, z, norm_scatter_out, norm_scatter_idx, norm_scatter_mask, z_in_scatter_order):
+        assert torch.equal(qkv, logical[:, :6])
+        assert torch.equal(torch.cat([b, a], dim=1), logical[:, :2])
+        assert norm_scatter_idx is scatter and norm_scatter_mask is metadata.pcp_scatter_mask
+        assert z_in_scatter_order is fused
+        gates = z if z_in_scatter_order else z[scatter]
+        norm_scatter_out.copy_(qkv.cumsum(0)[scatter, :2].view_as(out) + gates)
+
+    monkeypatch.setattr(gdn, "fused_gdn_prepare", prepare)
+    layer._forward_core = core
+    result = gdn.AscendGatedDeltaNetAttention.forward(layer, physical[:local_rows])
+    expected = (logical.cumsum(0)[:, :2] + logical[:, 6:])[scatter]
+    assert torch.equal(result, expected.chunk(4)[1])
+    assert out_proj.call_args.kwargs == {"input_is_scatter_ordered": True}
+    assert group.all_gather.call_count == int(fused)
+    assert regular_gather.call_count == int(not fused)

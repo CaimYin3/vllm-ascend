@@ -85,7 +85,7 @@ The details of each configuration option are as follows:
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enable_contiguous_pcp_rows` | bool | `false` | For eager Qwen4Exp prefill with PCP2 and TP2, keep contiguous token shards through runs of at least three consecutive GDN layers within one PP stage. The path requires a single prefill request with evenly divisible token rows and sequence parallelism. PLE and DeepStack layers end a run. |
+| `enable_contiguous_pcp_rows` | bool | `false` | For eager Qwen4Exp prefill with PCP2 and TP2, restore request order while unpacking GDN projections. HC and MoE keep their original token shards. Requires one unpadded prefill request with token count divisible by four, packed QKVZ, HC and MoE sequence parallelism, no ubatching and no LoRA. Other inputs use the standard path. |
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
