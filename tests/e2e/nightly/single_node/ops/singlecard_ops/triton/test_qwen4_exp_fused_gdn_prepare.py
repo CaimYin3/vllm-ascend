@@ -3,9 +3,14 @@
 
 import pytest
 import torch
+from vllm.triton_utils import triton
 
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import GdnPrepareWarmupDescriptor
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
-from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
+from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import (
+    GDN_NORM_SCATTER_KERNEL,
+    gdn_layer_norm_scatter_npu,
+)
 
 
 @pytest.mark.parametrize(
@@ -188,6 +193,39 @@ def test_gdn_layer_norm_long_pcp_prefill(heads, qkv_width, rank_ordered_z, scatt
     if indices is not None:
         expected = expected[indices.cpu()]
     _assert_norm_close(actual.cpu(), expected.to(x.dtype))
+
+
+def test_packed_norm_warmup_covers_pcp_boundary(monkeypatch):
+    dtype = torch.bfloat16
+    descriptor = GdnPrepareWarmupDescriptor(4096, 16, 128, dtype, dtype, 8192)
+    events = []
+    previous = triton.knobs.compilation.listener
+
+    def listener(**event):
+        if event["src"].name == "_gdn_layer_norm_scatter_kernel":
+            events.append(event["cache_hit"])
+        if previous is not None:
+            previous(**event)
+
+    monkeypatch.setattr(triton.knobs.compilation, "listener", listener)
+    keys = GDN_NORM_SCATTER_KERNEL.get_warmup_keys(
+        descriptor, max_logical_rows=4096, weight_dtype=dtype, activation="sigmoid", eps=1e-6
+    )
+    assert len(keys) == 4
+    for key in keys:
+        GDN_NORM_SCATTER_KERNEL.compile(key)
+    events.clear()
+    weight = torch.ones(128, dtype=dtype, device="npu")
+    for rows in (508, 511, 512, 513, 516):
+        x = torch.randn(rows, 16, 128, dtype=dtype, device="npu")
+        packed = torch.randn(rows, 6144, dtype=dtype, device=x.device)
+        z = packed[:, 4096:].view_as(x)
+        restore = torch.arange(rows, dtype=torch.int64, device=x.device)
+        valid = torch.ones(rows, dtype=torch.bool, device=x.device)
+        for indices, mask in ((None, None), (restore, valid)):
+            gdn_layer_norm_scatter_npu(x, z, weight, 1e-6, indices, mask, activation="sigmoid", restore_idx=restore)
+            # A fresh compilation or a persistent-cache load would both invoke the listener.
+            assert not events, (rows, indices is not None, events)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

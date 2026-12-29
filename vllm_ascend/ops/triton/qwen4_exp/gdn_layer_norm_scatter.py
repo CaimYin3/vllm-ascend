@@ -1,9 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import GdnPrepareWarmupDescriptor
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 _ACTIVATION_SWISH = 0
@@ -11,6 +18,7 @@ _ACTIVATION_SIGMOID = 1
 # Both gate layouts use the same FP32 temporaries. Eight rows of 16 x 128
 # features overflow the A5 unified buffer, so cap that shape at two rows.
 _PCP_NORM_TILE_ELEMENTS = 4096
+_MULTI_ROW_THRESHOLD = 512
 
 
 def _activation_id(activation: str) -> int:
@@ -128,6 +136,133 @@ def _gdn_layer_norm_scatter_kernel(
             tl.store(y_ptrs, y, mask=in_bounds[:, None, None] & feature_mask)
 
 
+def _norm_config(
+    rows: int, heads: int, dim: int, *, contiguous_scatter: bool, rank_ordered_z: bool
+) -> tuple[int, int, int, bool]:
+    block_n = triton.next_power_of_2(dim)
+    max_rows = 8 if rows >= _MULTI_ROW_THRESHOLD else 1
+    dense_heads = max_rows > 1 and contiguous_scatter and dim == block_n
+    # Three groups of 4 or 8 complete heads fit 8 or 4 rows per tile respectively.
+    grouped = dense_heads and dim == 128 and heads in (12, 24)
+    block_h = heads // 3 if grouped else triton.next_power_of_2(heads)
+    block_t = min(max_rows, max(1, _PCP_NORM_TILE_ELEMENTS // (block_h * block_n)))
+    dense_scatter = grouped or (dense_heads and rank_ordered_z and heads == block_h and block_t > 1)
+    return block_t, block_h, block_n, dense_scatter
+
+
+class GdnNormScatterKernel(AscendTritonJitKernel["GdnNormScatterKernel.CompileKey"]):
+    kernel = _gdn_layer_norm_scatter_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        heads: int
+        dim: int
+        dtype: torch.dtype
+        weight_dtype: torch.dtype
+        activation: int
+        scatter: bool
+        rows: int
+        # Runtime arguments used to reproduce the layer's launch.
+        z_stride: int = field(compare=False)
+        eps: float = field(compare=False)
+
+    def get_warmup_keys(
+        self,
+        descriptor: GdnPrepareWarmupDescriptor,
+        *,
+        max_logical_rows: int,
+        weight_dtype: torch.dtype,
+        activation: str,
+        eps: float,
+    ) -> list["GdnNormScatterKernel.CompileKey"]:
+        heads, dim = descriptor.heads, descriptor.dim
+        if min(descriptor.width, heads, dim, descriptor.max_tokens) <= 0:
+            return []
+        # TP1 keeps Z in rank order for both layouts. Only scatter includes padded rows.
+        keys = []
+        for scatter, limit in ((False, max_logical_rows), (True, descriptor.max_tokens)):
+            seen = set()
+            for rows in (1, _MULTI_ROW_THRESHOLD):
+                if rows > limit:
+                    continue
+                tile = _norm_config(rows, heads, dim, contiguous_scatter=scatter, rank_ordered_z=True)
+                if tile in seen:
+                    continue
+                seen.add(tile)
+                keys.append(
+                    self.CompileKey(
+                        heads=heads,
+                        dim=dim,
+                        dtype=descriptor.dtype,
+                        weight_dtype=weight_dtype,
+                        activation=_activation_id(activation),
+                        scatter=scatter,
+                        rows=rows,
+                        z_stride=descriptor.width + heads * dim,
+                        eps=eps,
+                    )
+                )
+        return keys
+
+    def warmup_inputs(self, key: "GdnNormScatterKernel.CompileKey") -> dict[str, Any]:
+        shape = (key.rows, key.heads, key.dim)
+        return dict(
+            x=TritonWarmupTensor(key.dtype, shape=shape),
+            out=TritonWarmupTensor(key.dtype, shape=shape),
+            weight=TritonWarmupTensor(key.weight_dtype, shape=(key.dim,)),
+            z=TritonWarmupTensor(key.dtype, shape=shape, strides=(key.z_stride, key.dim, 1)),
+            indices=TritonWarmupTensor(torch.int64, shape=(key.rows,)) if key.scatter else None,
+            valid=TritonWarmupTensor(torch.bool, shape=(key.rows,)) if key.scatter else None,
+            restore_idx=TritonWarmupTensor(torch.int64, shape=(key.rows,)),
+            eps=key.eps,
+            activation=key.activation,
+        )
+
+    def __call__(self, x, out, weight, z, indices, valid, restore_idx, eps, activation) -> None:
+        rows, heads, dim = out.shape
+        contiguous_scatter = (
+            indices is not None
+            and x.shape[0] > 0
+            and (restore_idx is not None or z.shape[0] >= x.shape[0])
+            and x.stride(1) == z.stride(1) == dim
+        )
+        block_t, block_h, block_n, dense_scatter = _norm_config(
+            rows, heads, dim, contiguous_scatter=contiguous_scatter, rank_ordered_z=restore_idx is not None
+        )
+        init_device_properties_triton()
+        tasks = triton.cdiv(rows, block_t) * triton.cdiv(heads, block_h)
+        grid = (min(get_vectorcore_num(), tasks),)
+        # Keep the same positional launch as packed Prepare on the per-layer path.
+        launch = partial(self.kernel.warmup, grid=grid) if self._warming else self.kernel[grid]
+        launch(
+            x,
+            out,
+            weight,
+            z,
+            indices,
+            valid,
+            restore_idx,
+            rows,
+            x.stride(0),
+            x.stride(1),
+            z.stride(0),
+            z.stride(1),
+            out.stride(0),
+            out.stride(1),
+            eps,
+            HEADS=heads,
+            N=dim,
+            BLOCK_T=block_t,
+            BLOCK_H=block_h,
+            BLOCK_N=block_n,
+            ACTIVATION=activation,
+            DENSE_SCATTER=dense_scatter,
+        )
+
+
+GDN_NORM_SCATTER_KERNEL = GdnNormScatterKernel()
+
+
 def gdn_layer_norm_scatter_npu(
     x: torch.Tensor,
     z: torch.Tensor,
@@ -185,46 +320,5 @@ def gdn_layer_norm_scatter_npu(
     if out.numel() == 0:
         return out
 
-    init_device_properties_triton()
-    heads, dim = x.shape[1:]
-    block_n = triton.next_power_of_2(dim)
-    max_rows = 8 if output_rows >= 512 else 1
-    dense_heads = (
-        max_rows > 1
-        and indices is not None
-        and x.shape[0] > 0
-        and (restore_idx is not None or z.shape[0] >= x.shape[0])
-        and dim == block_n
-        and x.stride(1) == z.stride(1) == block_n
-    )
-    # Three groups of 4 or 8 complete heads fit 8 or 4 rows per tile respectively.
-    grouped = dense_heads and dim == 128 and heads in (12, 24)
-    block_h = heads // 3 if grouped else triton.next_power_of_2(heads)
-    block_t = min(max_rows, max(1, _PCP_NORM_TILE_ELEMENTS // (block_h * block_n)))
-    tasks = triton.cdiv(output_rows, block_t) * triton.cdiv(heads, block_h)
-    grid = (min(get_vectorcore_num(), tasks),)
-    _gdn_layer_norm_scatter_kernel[grid](
-        x,
-        out,
-        weight,
-        z,
-        indices,
-        valid,
-        restore_idx,
-        output_rows,
-        x.stride(0),
-        x.stride(1),
-        z.stride(0),
-        z.stride(1),
-        out.stride(0),
-        out.stride(1),
-        eps,
-        HEADS=heads,
-        N=dim,
-        BLOCK_T=block_t,
-        BLOCK_H=block_h,
-        BLOCK_N=block_n,
-        ACTIVATION=_activation_id(activation),
-        DENSE_SCATTER=grouped or (dense_heads and restore_idx is not None and heads == block_h and block_t > 1),
-    )
+    GDN_NORM_SCATTER_KERNEL(x, out, weight, z, indices, valid, restore_idx, eps, _activation_id(activation))
     return out

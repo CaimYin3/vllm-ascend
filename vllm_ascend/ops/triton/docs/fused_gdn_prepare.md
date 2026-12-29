@@ -98,6 +98,20 @@ head tile width and padded head dimension, with a minimum of one row. For
 Qwen4-35B-A3B with PCP2 and TP1, a tile holds at most two rows of 16 × 128
 features. This applies to both logical and rank-major output order.
 
+For packed TP1 with PCP enabled, the metadata builder registers gated RMSNorm
+alongside Prepare in the existing JIT warmup registry. Both output layouts use
+an int64 restore index and the packed Z stride. Only scatter also takes int64
+indices and a Boolean mask. Warmup uses the layer's activation, weight dtype
+and epsilon. It compiles without allocating model inputs or running the kernel.
+
+Row count and strides are runtime arguments. At 512 output rows, the row tile
+and dense scatter flag can change. Warmup considers 1 and 512 rows up to the
+logical or padded scatter bound and keeps one representative per distinct tile
+in each layout. For 16 heads of width 128 this gives four variants. For 32
+heads of the same width the tile stays at one row and only two variants are
+needed. The existing `kernel_config.enable_jit_warmup` setting controls this
+step. Disabling it leaves compilation to the first use of each variant.
+
 With at least 512 scatter rows, nonempty X, and contiguous heads within
 each X and Z row, the kernel can load contiguous feature vectors. A
 rank-ordered gate with power-of-two head count and dimension uses the
@@ -132,14 +146,16 @@ Use PyTorch slicing, contiguous copies, and zero initialization as the reference
 batches, tail tiles, and special floating-point values. The long PCP2 test
 checks both output orders for 513 tokens with 16 local V heads. Padded
 scatter tests cover 12 and 24 heads with both gate layouts, invalid indices,
-strided views and a final tile containing only one valid row.
+strided views and a final tile containing only one valid row. The Norm warmup
+test checks the Triton listener for compilation or cache loads during both
+output layouts at 508, 511, 512, 513 and 516 rows.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_gdn_prepare.py::test_fused_gdn_prepare
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_fused_gdn_prepare.py
 ```
 
-Shared FLA dispatch and Prepare warmup are covered by the CPU tests:
+The CPU tests cover shared FLA dispatch, Prepare warmup and packed Norm warmup.
 
 ```bash
 pytest -q tests/ut/ops/test_fused_gdn_prepare.py

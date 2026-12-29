@@ -22,6 +22,7 @@ from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMet
 from vllm_ascend.ops import head_parallel
 from vllm_ascend.ops.triton.fla import fused_gdn_prepare as ops
 from vllm_ascend.ops.triton.qwen4_exp import fused_gdn_prepare as packed_ops
+from vllm_ascend.ops.triton.qwen4_exp import gdn_layer_norm_scatter as norm_ops
 
 kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
@@ -302,6 +303,7 @@ def assert_compile_metadata_matches_runtime_launches(owner, keys, tokens_to_chec
 def test_builder_registers_packed_prepare_for_opted_in_layer(tp, pcp, restore, monkeypatch):
     model = layer(tp=tp)
     model.use_packed_gdn = True
+    model.norm = SimpleNamespace(weight=torch.ones(128), activation="sigmoid", eps=1e-5)
     model.vllm_config.parallel_config.tensor_parallel_size = tp
     model.vllm_config.parallel_config.prefill_context_parallel_size = pcp
     model.vllm_config.compilation_config.cudagraph_capture_sizes = [8192]
@@ -316,9 +318,15 @@ def test_builder_registers_packed_prepare_for_opted_in_layer(tp, pcp, restore, m
     with registry.activate():
         build_metadata(worker.vllm_config, ["0"], builder_cls)
     expected = descriptor(tp=tp * pcp, maximum=8192 * pcp)
-    assert len(registry) == 1
+    assert len(registry) == (2 if restore else 1)
     assert registry._registrations[packed_ops._PACKED_GDN_PREPARE_KERNEL] == [((expected,), {"pcp": restore})]
     assert ops._GDN_PREPARE_KERNEL not in registry._registrations
+    if restore:
+        assert registry._registrations[norm_ops.GDN_NORM_SCATTER_KERNEL] == [
+            ((expected,), dict(max_logical_rows=8192, weight_dtype=torch.float32, activation="sigmoid", eps=1e-5))
+        ]
+    else:
+        assert norm_ops.GDN_NORM_SCATTER_KERNEL not in registry._registrations
 
 
 @pytest.mark.parametrize("max_tokens", [31, 32, 3584])
@@ -362,6 +370,70 @@ def test_packed_prepare_warmup_uses_runtime_kernel(monkeypatch, max_tokens, pcp)
         launch = kernel.__getitem__.return_value.call_args
         assert launch.args[6] is indices and launch.args[7] == max_tokens
         assert launch.args[9:] == call.args[9:]
+
+
+@pytest.mark.parametrize(
+    "heads,logical_limit,scatter_limit,logical_rows,scatter_rows",
+    [
+        (16, 255, 510, [1], [1]),
+        (16, 256, 512, [1], [1, 512]),
+        (16, 512, 1024, [1, 512], [1, 512]),
+        (24, 512, 1024, [1], [1, 512]),  # Only grouped scatter changes tile.
+        (32, 512, 1024, [1], [1]),  # The tile budget limits both layouts to one row.
+    ],
+)
+def test_packed_norm_warmup_deduplicates_tiles(heads, logical_limit, scatter_limit, logical_rows, scatter_rows):
+    desc = ops.GdnPrepareWarmupDescriptor(4096, heads, 128, torch.bfloat16, torch.bfloat16, scatter_limit)
+    keys = norm_ops.GDN_NORM_SCATTER_KERNEL.get_warmup_keys(
+        desc, max_logical_rows=logical_limit, weight_dtype=torch.float32, activation="silu", eps=1e-6
+    )
+    assert [k.rows for k in keys if not k.scatter] == logical_rows
+    assert [k.rows for k in keys if k.scatter] == scatter_rows
+    assert all(k.activation == 0 for k in keys)
+
+
+def test_packed_norm_warmup_matches_runtime(monkeypatch):
+    owner = norm_ops.GdnNormScatterKernel()
+    kernel = Mock()
+    kernel.__getitem__ = Mock(return_value=Mock())
+    monkeypatch.setattr(owner, "kernel", kernel)
+    monkeypatch.setattr(norm_ops, "GDN_NORM_SCATTER_KERNEL", owner)
+    monkeypatch.setattr(norm_ops, "init_device_properties_triton", Mock())
+    monkeypatch.setattr(norm_ops, "get_vectorcore_num", lambda: 48)
+    keys = owner.get_warmup_keys(
+        descriptor(), max_logical_rows=2048, weight_dtype=torch.float32, activation="sigmoid", eps=1e-5
+    )
+    with patch.object(torch, "empty", side_effect=AssertionError("warmup must not allocate payloads")):
+        for key in keys:
+            owner.compile(key)
+    kernel.__getitem__.assert_not_called()
+    assert kernel.warmup.call_count == 4
+
+    def signature(call):
+        pointers = tuple(t.dtype if t is not None else None for t in call.args[:7])
+        return pointers, call.args[8:], {k: v for k, v in call.kwargs.items() if k != "grid"}
+
+    warmed = [signature(call) for call in kernel.warmup.call_args_list]
+    weight = torch.ones(128, dtype=torch.float32, device="meta")
+    for rows in (508, 511, 512, 513, 516):
+        for scatter in (False, True):
+            # Padded scatter crosses the boundary even when fewer than 512 rows are live.
+            live = rows - 1 if scatter else rows
+            x = torch.empty((live, 16, 128), dtype=torch.bfloat16, device="meta")
+            packed = torch.empty((rows, 6144), dtype=x.dtype, device=x.device)
+            z = packed[:, 4096:].view(rows, 16, 128)
+            restore = torch.empty(live, dtype=torch.int64, device=x.device)
+            indices = torch.empty(rows, dtype=torch.int64, device=x.device) if scatter else None
+            mask = torch.empty(rows, dtype=torch.bool, device=x.device) if scatter else None
+            norm_ops.gdn_layer_norm_scatter_npu(
+                x, z, weight, 1e-5, indices, mask, activation="sigmoid", restore_idx=restore
+            )
+            launch = kernel.__getitem__.return_value.call_args
+            assert launch.args[7] == rows
+            assert launch.kwargs["ACTIVATION"] == 1
+            assert launch.kwargs["BLOCK_T"] == (2 if rows >= 512 else 1)
+            assert launch.kwargs["DENSE_SCATTER"] == (scatter and rows >= 512)
+            assert warmed.count(signature(launch)) == 1
 
 
 def _shard_packed_gdn(model, monkeypatch):

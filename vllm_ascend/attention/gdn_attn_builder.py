@@ -556,6 +556,16 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
                     pure_pcp = pcp_size > 1 and config.parallel_config.tensor_parallel_size == 1
                     register_packed_gdn_prepare_warmup(descriptor, pcp=pure_pcp)
+                    if pure_pcp:
+                        from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import GDN_NORM_SCATTER_KERNEL
+
+                        GDN_NORM_SCATTER_KERNEL.register_warmup(
+                            descriptor,
+                            max_logical_rows=maximum,
+                            weight_dtype=layer.norm.weight.dtype,
+                            activation=layer.norm.activation,
+                            eps=layer.norm.eps,
+                        )
                 else:
                     register_gdn_prepare_warmup(descriptor)
 
