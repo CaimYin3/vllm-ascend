@@ -233,10 +233,6 @@ runner_mapping:
   tests/e2e/pull_request/two_card/ops:
     default: a3-2-ops
     also: a5-1
-  # Both targets exercise PCP replay and INT8. MXFP8 requires Ascend 950.
-  tests/e2e/pull_request/two_card/test_gdn_pcp\.py$:
-    default: a3-2
-    also: a5-2
   tests/e2e/pull_request/two_card:
     default: a3-2
     310p: 310p-2
