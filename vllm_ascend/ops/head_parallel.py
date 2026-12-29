@@ -202,7 +202,9 @@ class HeadParallelRowLinear(RowParallelLinear):
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
         if not skip_reduce:
-            output = self._reduce_output(output, scatter_idx, scatter_mask, input_is_scatter_ordered, pcp_output_indices)
+            output = self._reduce_output(
+                output, scatter_idx, scatter_mask, input_is_scatter_ordered, pcp_output_indices
+            )
         if not self.return_bias:
             return output
         return output, self.bias if self.skip_bias_add else None
