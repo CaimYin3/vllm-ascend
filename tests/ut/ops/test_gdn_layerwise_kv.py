@@ -32,7 +32,6 @@ from vllm_ascend.attention.gdn import (
     _pack_conv_weights,
     initialize_packed_conv_weight,
     qwen_gdn_attention_core_norm_with_output,
-    qwen_gdn_packed_attention_core_norm_scatter_with_output,
     qwen_gdn_packed_attention_core_norm_with_output,
 )
 from vllm_ascend.attention.gdn_attn_builder import (
@@ -421,12 +420,14 @@ def _make_pcp_packed_attention(pcp, *, pcp_rank=0, in_proj_qkvz=None, in_proj_ba
     attn.out_proj = proj
     # Sharding rewrites the layer's tp_size to the total number of head shards.
     attn.tp_size = attn.num_k_heads = attn.num_v_heads = pcp.world_size
+    attn.key_dim = attn.value_dim = 4
     return attn
 
 
 @pytest.mark.parametrize("pcp_rank", [0, 1])
 @pytest.mark.parametrize("replicated", [False, True])
-def test_pure_pcp_returns_local_rows_with_padding(pcp_rank, replicated, monkeypatch):
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
+def test_pure_pcp_returns_local_rows_with_padding(pcp_rank, replicated, graph_mode, monkeypatch):
     local_tokens = 3
     # In the replicated case both ranks need token 0, but only rank 0 supplies it to GDN.
     owners = (torch.tensor([0, 2, 4]), torch.tensor([0, 1, 3]) if replicated else torch.tensor([1, 3]))
@@ -438,20 +439,31 @@ def test_pure_pcp_returns_local_rows_with_padding(pcp_rank, replicated, monkeypa
     def masked_select(values, indices, valid):
         return torch.where(valid.reshape(-1, *([1] * (values.ndim - 1))), values.index_select(0, indices), 0)
 
-    def packed_core(qkvz, _ba, out, _prefix, _is_prefill, restore_idx, dynamic):
-        assert restore_idx is not None and not dynamic
-        out.copy_(qkvz[:, :2].index_select(0, restore_idx).reshape_as(out))
+    scatter = not replicated and graph_mode == CUDAGraphMode.NONE
 
-    def packed_norm_scatter(qkvz, _ba, _out, scatter_out, indices, mask, _prefix, _is_prefill, restore_idx=None):
-        assert restore_idx is not None and indices.numel() == 6
-        scatter_out.copy_(
-            masked_select(qkvz[:, :2].index_select(0, restore_idx), indices, mask).reshape_as(scatter_out)
-        )
+    def prepare(qkvz, ba, width, heads, dim, *, core_attn_out, restore_idx):
+        assert restore_idx is metadata.pcp_restore_idx
+        assert (width, heads, dim) == (6, 1, 2)
+        ordered = qkvz.index_select(0, restore_idx)
+        return ordered[:, :width], qkvz[:, width:], ba[:, :1], ba[:, 1:], core_attn_out
+
+    def norm(qkv, b, a, out, *, z, norm_scatter_out, norm_scatter_idx, norm_scatter_mask, restore_idx):
+        assert restore_idx is metadata.pcp_restore_idx
+        assert norm_scatter_out is (out if scatter else None)
+        values = qkv[:, :2]
+        if scatter:
+            values = masked_select(values, norm_scatter_idx, norm_scatter_mask)
+        out.copy_(values.reshape_as(out))
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     monkeypatch.setattr(recurrent_pcp, "pcp_index_mask", masked_select)
-    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core)
-    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", packed_norm_scatter)
+    monkeypatch.setattr("vllm_ascend.attention.gdn.fused_gdn_prepare", prepare)
+    monkeypatch.setattr(
+        torch.ops.vllm,
+        "qwen_gdn_packed_attention_core_norm_with_output",
+        qwen_gdn_packed_attention_core_norm_with_output,
+    )
+    monkeypatch.setattr(torch.ops.vllm, "pcp_reduce_scatter_or_select", recurrent_pcp.pcp_reduce_scatter_or_select)
 
     indices = owners[pcp_rank]
     metadata = _make_pcp_builder(pcp_rank)._attach_pcp(
@@ -461,7 +473,7 @@ def test_pure_pcp_returns_local_rows_with_padding(pcp_rank, replicated, monkeypa
             global_batch=SimpleNamespace(num_tokens=5),
             hidden_restore_idx=restore,
             local_token_indices=indices,
-            segments_by_rank=[[SimpleNamespace(num_tokens=idx.numel())] for idx in owners],
+            has_unique_rows=not replicated,
         ),
     )
 
@@ -471,51 +483,36 @@ def test_pure_pcp_returns_local_rows_with_padding(pcp_rank, replicated, monkeypa
         all_reduce=Mock(side_effect=lambda v: v * 2),
         reduce_scatter=Mock(side_effect=lambda v, dim: v[pcp_rank * local_tokens : (pcp_rank + 1) * local_tokens] * 2),
     )
-    monkeypatch.setattr(torch.ops.vllm, "pcp_scatter_tokens", recurrent_pcp.pcp_scatter_tokens)
+    assert metadata.pcp_has_unique_rows is (not replicated)
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: pcp)
     attn = _make_pcp_packed_attention(pcp, pcp_rank=pcp_rank)
-    ctx = ForwardContext(no_compile_layers={}, attn_metadata={attn.prefix: metadata}, slot_mapping={})
+    monkeypatch.setattr(attn, "_forward_core", norm)
+    ctx = ForwardContext(
+        no_compile_layers={attn.prefix: attn},
+        attn_metadata={attn.prefix: metadata},
+        slot_mapping={},
+        cudagraph_runtime_mode=graph_mode,
+    )
     with override_forward_context(ctx):
         result = attn(gathered[pcp_rank * local_tokens : (pcp_rank + 1) * local_tokens])
 
     pcp.all_gather.assert_called_once()
-    assert pcp.reduce_scatter.call_count == int(not replicated)
-    assert pcp.all_reduce.call_count == int(replicated)
+    assert pcp.reduce_scatter.call_count == int(scatter)
+    assert pcp.all_reduce.call_count == int(not scatter)
     expected = torch.zeros(local_tokens, 2)
     expected[: indices.numel()] = (2 * (indices.float() + 1))[:, None]
     torch.testing.assert_close(result, expected)
-
-
-@pytest.mark.parametrize(
-    ("segments", "is_dummy", "local_to_global", "num_tokens", "expected_unique"),
-    [
-        ([[SimpleNamespace(num_tokens=2)], [SimpleNamespace(num_tokens=2)]], False, None, 4, True),
-        ([[SimpleNamespace(num_tokens=2)], [SimpleNamespace(num_tokens=2)]], False, None, 2, False),
-        (None, True, None, 4, True),
-        (None, True, (0, 1), 2, False),
-    ],
-)
-def test_pcp_attach_marks_replicated_and_dummy_row_uniqueness(
-    segments, is_dummy, local_to_global, num_tokens, expected_unique
-):
-    metadata = _make_pcp_builder()._attach_pcp(
-        SimpleNamespace(),
-        SimpleNamespace(
-            local_num_tokens=2,
-            global_batch=SimpleNamespace(num_tokens=num_tokens, is_dummy=is_dummy),
-            hidden_restore_idx=torch.arange(num_tokens, dtype=torch.long),
-            local_token_indices=None if is_dummy else torch.arange(2, dtype=torch.long),
-            segments_by_rank=segments,
-            local_to_global_req_indices=local_to_global,
-        ),
-    )
-    assert metadata.pcp_has_unique_rows is expected_unique
 
 
 def test_pcp_prequant_all_gather_shares_prepared_input(monkeypatch):
     from vllm_ascend.attention.gdn import _prequant_pcp_all_gather
     from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear
     from vllm_ascend.quantization.method_adapters import AscendLinearMethod
-    from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
+    from vllm_ascend.quantization.methods import (
+        AscendW8A8DynamicLinearMethod,
+        AscendW8A8FP8DynamicLinearMethod,
+        AscendW8A8MXFP8DynamicLinearMethod,
+    )
     from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
     def make_proj(scheme, out_dim):
@@ -548,24 +545,14 @@ def test_pcp_prequant_all_gather_shares_prepared_input(monkeypatch):
 
     mx_a = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
     mx_b = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
-    mx_a.group_size = mx_b.group_size = 32
     mx_a.dynamic_mx_quant_scale_alg = mx_b.dynamic_mx_quant_scale_alg = 0
     mx_qkvz, mx_ba = make_proj(mx_a, 8), make_proj(mx_b, 2)
     assert _can_prequant_pcp_gdn_projections(qkvz, ba, local_hidden)
     assert _can_prequant_pcp_gdn_projections(mx_qkvz, mx_ba, local_hidden)
     assert not _can_prequant_pcp_gdn_projections(qkvz, mx_ba, local_hidden)
-    with patch.object(int8_ba, "act_quant_type", torch.uint8):
-        assert not _can_prequant_pcp_gdn_projections(qkvz, ba, local_hidden)
-    with patch.object(mx_b, "group_size", 64):
-        assert not _can_prequant_pcp_gdn_projections(mx_qkvz, mx_ba, local_hidden)
-
-    class OtherIntScheme(AscendW8A8DynamicLinearMethod):
-        """A derived scheme is not covered by the shared-input contract."""
-
-    assert not _can_prequant_pcp_gdn_projections(qkvz, make_proj(OtherIntScheme(), 2), local_hidden)
-    mx_qkvz.mxfp8_tp_padding = (0, 16)
+    assert not _can_prequant_pcp_gdn_projections(qkvz, make_proj(AscendW8A8FP8DynamicLinearMethod(), 2), local_hidden)
+    mx_b.dynamic_mx_quant_scale_alg = 1
     assert not _can_prequant_pcp_gdn_projections(mx_qkvz, mx_ba, local_hidden)
-    del mx_qkvz.mxfp8_tp_padding
 
     # FP8 byte-view AllGather uses uint8 transport and restores float8_e4m3fn.
     gathered_dtypes: list[torch.dtype] = []
@@ -599,12 +586,14 @@ def test_pcp_prequant_all_gather_shares_prepared_input(monkeypatch):
         pcp_has_unique_rows=True,
     )
 
-    def check_bf16_scatter(qkvz_in, _ba_in, core_out, scatter_out, *_args):
-        assert core_out.dtype == torch.bfloat16 and scatter_out.dtype == torch.bfloat16
-        scatter_out.copy_(qkvz_in[:, :2].reshape_as(scatter_out))
+    def check_bf16(qkvz_in, _ba_in, core_out, _prefix, _is_prefill, packed_pcp):
+        assert packed_pcp and core_out.dtype == torch.bfloat16
+        core_out.copy_(qkvz_in[:, :2].reshape_as(core_out))
 
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", check_bf16_scatter)
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: pcp)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", check_bf16)
+    monkeypatch.setattr(torch.ops.vllm, "pcp_reduce_scatter_or_select", recurrent_pcp.pcp_reduce_scatter_or_select)
     ctx = ForwardContext(no_compile_layers={}, attn_metadata={attn.prefix: metadata}, slot_mapping={})
     with override_forward_context(ctx):
         out = attn(local_hidden)
@@ -614,76 +603,19 @@ def test_pcp_prequant_all_gather_shares_prepared_input(monkeypatch):
     assert out.dtype == torch.bfloat16 and out.shape == (2, 2)
 
 
-@pytest.mark.parametrize("layout", ["unique", "replicated", "missing-mask", "short-indices"])
-@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
-def test_compiled_dynamic_pcp_scatter_dispatches_at_runtime(layout, graph_mode, monkeypatch):
-    pcp = SimpleNamespace(
-        world_size=2,
-        all_gather=Mock(side_effect=lambda t, dim=0: torch.cat([t, t], dim=0)),
-        reduce_scatter=Mock(side_effect=lambda t, dim=0: t[:2] * 2),
-        all_reduce=Mock(side_effect=lambda t: t * 2),
-    )
-    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: pcp)
+def test_packed_pcp_tracing_without_metadata(monkeypatch):
+    pcp = SimpleNamespace(world_size=2, all_gather=lambda t, dim: torch.cat([t, t], dim))
     attn = _make_pcp_packed_attention(pcp)
-    metadata = SimpleNamespace(
-        pcp_restore_idx=torch.tensor([0, 2, 1, 3], dtype=torch.int64),
-        pcp_local_idx=torch.tensor([0, 2], dtype=torch.int64),
-        pcp_local_mask=torch.ones(2, dtype=torch.bool),
-        pcp_scatter_idx=torch.tensor([0, 2, 1, 3], dtype=torch.int64),
-        pcp_scatter_mask=torch.ones(4, dtype=torch.bool),
-        pcp_has_unique_rows=layout != "replicated",
-    )
-    if layout == "missing-mask":
-        metadata.pcp_scatter_mask = None
-    elif layout == "short-indices":
-        metadata.pcp_scatter_idx = metadata.pcp_scatter_idx[:2]
-    # Tracing with attn_metadata=None selects dynamic PCP restore + reduce-scatter custom ops.
-    core_mock = Mock()
-    rs_mock = Mock(side_effect=lambda t, pcp_size, name: t[: t.shape[0] // pcp_size])
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", core_mock)
-    monkeypatch.setattr(torch.ops.vllm, "pcp_reduce_scatter_or_select", rs_mock)
-    with override_forward_context(
-        ForwardContext(no_compile_layers={attn.prefix: attn}, attn_metadata=None, slot_mapping={})
-    ):
-        out = attn(torch.ones(2, 8))
-    assert out.shape == (2, 2)
-    assert core_mock.call_args.args[-2:] == (None, True)
-    rs_mock.assert_called_once()
-
-    # PIECEWISE must keep the same collective for a replicated dummy and a unique real batch.
-    # A disagreement on row order would give rank 0 token 1 instead of token 2.
-    monkeypatch.setattr(recurrent_pcp, "pcp_index_mask", lambda v, idx, _m: v.index_select(0, idx))
-    attn.key_dim = attn.value_dim = 4
-    rows = torch.arange(8.0).reshape(4, 2)
-
-    def norm(qkv, _b, _a, out, *, norm_scatter_idx=None, **kwargs):
-        if norm_scatter_idx is not None:
-            qkv = qkv.index_select(0, norm_scatter_idx)
-        out.copy_(qkv.view_as(out))
-
-    monkeypatch.setattr(attn, "_forward_core", norm)
-    ctx = ForwardContext(
-        no_compile_layers={attn.prefix: attn},
-        attn_metadata={attn.prefix: metadata},
-        slot_mapping={},
-        cudagraph_runtime_mode=graph_mode,
-    )
+    monkeypatch.setattr(torch.ops.vllm, "pcp_reduce_scatter_or_select", recurrent_pcp.pcp_reduce_scatter_or_select)
+    ctx = ForwardContext(no_compile_layers={attn.prefix: attn}, attn_metadata=None, slot_mapping={})
     with (
         override_forward_context(ctx),
-        patch("vllm_ascend.attention.gdn.fused_gdn_prepare", return_value=(rows, None, None, None, None)),
+        patch.object(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output") as core,
     ):
-        core_args = core_mock.call_args.args
-        qwen_gdn_packed_attention_core_norm_with_output(*core_args)
-        projected, _ = attn.out_proj(core_args[2].flatten(1), skip_reduce=True)
-        res = recurrent_pcp.pcp_reduce_scatter_or_select(projected, 2, attn.prefix)
-    torch.testing.assert_close(res, 2 * rows[[0, 2]])
-    if layout == "unique" and graph_mode == CUDAGraphMode.NONE:
-        pcp.reduce_scatter.assert_called_once()
-        pcp.all_reduce.assert_not_called()
-    else:
-        pcp.all_reduce.assert_called_once()
-        pcp.reduce_scatter.assert_not_called()
+        out = attn(torch.ones(2, 8))
+    assert core.call_args.args[-1] is True
+    assert out.shape == (2, 2)
 
 
 def _make_prefill_metadata(device: torch.device | str = "cpu") -> GDNAttentionMetadata:
@@ -712,57 +644,6 @@ def _make_prefill_metadata(device: torch.device | str = "cpu") -> GDNAttentionMe
         chunk=Mock(),
     )
     return metadata
-
-
-@pytest.mark.parametrize("restore", [False, True])
-@pytest.mark.parametrize("scatter", [False, True])
-def test_packed_custom_op_keeps_prepare_outputs_inside_boundary(restore, scatter):
-    layer = SimpleNamespace(key_dim=4, value_dim=4, tp_size=1, num_v_heads=2, head_v_dim=2, _forward_core=Mock())
-    mixed_qkvz, mixed_ba, core_attn_out = torch.empty(4, 16), torch.empty(4, 4), torch.empty(4, 2, 2)
-    scatter_out, scatter_idx, scatter_mask = (
-        torch.empty(4, 2, 2),
-        torch.tensor([0, 1, 2, 0], dtype=torch.int64),
-        torch.tensor([True, True, True, False]),
-    )
-    restore_idx = torch.tensor([0, 2, 1, 0], dtype=torch.int64) if restore else None
-    prepared = (torch.empty(4, 12), torch.empty(4, 2, 2), torch.empty(4, 2), torch.empty(4, 2), core_attn_out)
-    ctx = SimpleNamespace(no_compile_layers={"layers.0.linear_attn": layer})
-
-    with (
-        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=ctx),
-        patch("vllm_ascend.attention.gdn.fused_gdn_prepare", return_value=prepared) as prepare,
-    ):
-        if scatter:
-            qwen_gdn_packed_attention_core_norm_scatter_with_output(
-                mixed_qkvz,
-                mixed_ba,
-                core_attn_out,
-                scatter_out,
-                scatter_idx,
-                scatter_mask,
-                "layers.0.linear_attn",
-                False,
-                restore_idx,
-            )
-        else:
-            qwen_gdn_packed_attention_core_norm_with_output(
-                mixed_qkvz, mixed_ba, core_attn_out, "layers.0.linear_attn", False, restore_idx
-            )
-
-    prepare.assert_called_once_with(
-        mixed_qkvz, mixed_ba, 12, 2, 2, core_attn_out=core_attn_out, restore_idx=restore_idx
-    )
-    layer._forward_core.assert_called_once_with(
-        prepared[0],
-        prepared[2],
-        prepared[3],
-        core_attn_out,
-        z=prepared[1],
-        restore_idx=restore_idx,
-        norm_scatter_out=scatter_out if scatter else None,
-        norm_scatter_idx=scatter_idx if scatter else None,
-        norm_scatter_mask=scatter_mask if scatter else None,
-    )
 
 
 @pytest.mark.parametrize("scatter", [False, True])

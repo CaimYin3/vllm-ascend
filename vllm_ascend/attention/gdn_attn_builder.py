@@ -1696,11 +1696,7 @@ class AscendGDNPCPBackend(AscendGDNAttentionBackend):
     def get_builder_cls() -> type[AscendGDNAttentionMetadataBuilder]:
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 
-        if (
-            get_pcp_group().world_size > 1
-            and get_tp_group().world_size == 1
-            and AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
-        ):
+        if get_tp_group().world_size == 1 and AscendGatedDeltaNetAttention._supports_host_metadata_prefill():
             return AscendGDNPCPHostMetadataBuilder
         return AscendGDNPCPMetadataBuilder
 

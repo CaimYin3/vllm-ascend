@@ -1354,17 +1354,11 @@ def test_pcp_backend_selects_host_metadata_only_when_supported(monkeypatch):
     from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 
     tp = SimpleNamespace(world_size=2)
-    pcp = SimpleNamespace(world_size=2)
     monkeypatch.setattr(ascend_gdn_attn_builder, "get_tp_group", lambda: tp)
-    monkeypatch.setattr(ascend_gdn_attn_builder, "get_pcp_group", lambda: pcp)
     monkeypatch.setattr(AscendGatedDeltaNetAttention, "_supports_host_metadata_prefill", lambda: True)
     assert AscendGDNPCPBackend.get_builder_cls() is AscendGDNPCPMetadataBuilder
 
     tp.world_size = 1
-    pcp.world_size = 1
-    assert AscendGDNPCPBackend.get_builder_cls() is AscendGDNPCPMetadataBuilder
-
-    pcp.world_size = 2
     builder_cls = AscendGDNPCPBackend.get_builder_cls()
     assert builder_cls is AscendGDNPCPHostMetadataBuilder
     assert issubclass(builder_cls, PCPRecurrentMetadataBuilderMixin)

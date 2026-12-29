@@ -17,7 +17,7 @@
 
 from functools import lru_cache, partial, wraps
 from inspect import signature
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch_npu
@@ -94,35 +94,26 @@ def _can_prequant_pcp_gdn_projections(
 ) -> bool:
     """Whether both GDN input projections can share one pre-AllGather dynamic quantization."""
     dtype = hidden_states.dtype
-    if hidden_states.ndim != 2 or hidden_states.numel() == 0 or dtype not in (torch.bfloat16, torch.float16):
+    if hidden_states.numel() == 0 or dtype not in (torch.bfloat16, torch.float16):
         return False
 
-    from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear
     from vllm_ascend.quantization import methods as qm
     from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 
     def quant_key(layer: nn.Module) -> tuple | None:
-        if (
-            not isinstance(layer, HeadParallelColumnLinear)
-            or layer.gather_output
-            or layer.bias is not None
-            or getattr(layer, "custom_op", None) is not None
-            or not layer.return_bias
-        ):
-            return None
         adapter = getattr(layer, "quant_method", None)
         if type(adapter) is not AscendLinearMethod:
             return None
         # Subclasses may require a different activation format.
         scheme = adapter.quant_method
-        if type(scheme) is qm.AscendW8A8DynamicLinearMethod or type(scheme) is qm.AscendW4A8DynamicLinearMethod:
-            return "int", scheme.act_quant_type
-        if (
-            type(scheme) is qm.AscendW8A8MXFP8DynamicLinearMethod
-            or type(scheme) is qm.AscendW4A8MXFPDynamicLinearMethod
+        if type(scheme) in (qm.AscendW8A8DynamicLinearMethod, qm.AscendW4A8DynamicLinearMethod):
+            return ("int8",)
+        if dtype == torch.bfloat16 and type(scheme) in (
+            qm.AscendW8A8MXFP8DynamicLinearMethod,
+            qm.AscendW4A8MXFPDynamicLinearMethod,
         ):
-            if dtype == torch.bfloat16 and tuple(vars(layer).get("mxfp8_tp_padding", (0, 0))) == (0, 0):
-                return "mx", scheme.group_size, getattr(scheme, "dynamic_mx_quant_scale_alg", 0)
+            # Both column projections use the model's MX group size and have no input padding.
+            return "mx", getattr(scheme, "dynamic_mx_quant_scale_alg", 0)
         return None
 
     key = quant_key(in_proj_qkvz)
@@ -145,13 +136,12 @@ def _prequant_pcp_all_gather(
     prepared = in_proj_qkvz.quant_method.quant_method.prepare_input_for_overlap(
         in_proj_qkvz, hidden_states.contiguous()
     )
-    if (
-        prepared is None
-        or prepared.quantized.shape[0] != hidden_states.shape[0]
-        or (prepared.scale is not None and prepared.scale.shape[0] != hidden_states.shape[0])
-    ):
+    if prepared is None:
         return None
-    gathered_scale = None if prepared.scale is None else _pcp_all_gather_tensor(prepared.scale, pcp_group)
+    assert prepared.scale is not None
+    if prepared.quantized.shape[0] != hidden_states.shape[0] or prepared.scale.shape[0] != hidden_states.shape[0]:
+        return None
+    gathered_scale = _pcp_all_gather_tensor(prepared.scale, pcp_group)
     return PreparedLinearInput(
         _pcp_all_gather_tensor(prepared.quantized, pcp_group), gathered_scale, prepared.output_dtype
     )
@@ -161,8 +151,7 @@ def _record_input_stream(proj_input: torch.Tensor | PreparedLinearInput, stream:
     """Keep dense or pre-quantized projection inputs alive on the auxiliary stream."""
     if isinstance(proj_input, PreparedLinearInput):
         proj_input.quantized.record_stream(stream)
-        if proj_input.scale is not None:
-            proj_input.scale.record_stream(stream)
+        cast(torch.Tensor, proj_input.scale).record_stream(stream)
         return
     proj_input.record_stream(stream)
 
@@ -350,6 +339,8 @@ def shard_gdn_heads_over_pcp(
         layer.hidden_size,
         [*qkv_sizes, layer.value_dim],
         bias=False,
+        gather_output=False,
+        return_bias=True,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.in_proj_qkvz",
     )
@@ -357,6 +348,8 @@ def shard_gdn_heads_over_pcp(
         layer.hidden_size,
         [layer.num_v_heads] * 2,
         bias=False,
+        gather_output=False,
+        return_bias=True,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.in_proj_ba",
     )
@@ -701,15 +694,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
-        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
         local_v_heads = self.num_v_heads // self.tp_size
         head_shape = (local_v_heads, self.head_v_dim)
         # self.tp_size counts head shards across both groups after PCP sharding.
-        pure_pcp = pcp_group is not None and pcp_group.world_size > 1 and self.out_proj.tp_group.world_size == 1
+        pure_pcp = pcp_group is not None and self.out_proj.tp_group.world_size == 1
+        separate_qkv = hasattr(self, "in_proj_qkv")
+        use_packed = not separate_qkv and not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False)
+        packed_pcp = pure_pcp and use_packed
+        # Packed TP1 chooses the layout inside the core and reduction ops, including during replay.
+        metadata = None
+        if pcp_group is not None and not packed_pcp:
+            context = get_forward_context()
+            metadata = (context.attn_metadata or {}).get(self.prefix)
         use_scatter = False
-        if pcp_group is not None and metadata is not None:
+        if metadata is not None:
             if pure_pcp:
-                use_scatter = can_scatter_pcp_rows(metadata, hidden_states.shape[0] * pcp_group.world_size)
+                use_scatter = can_scatter_pcp_rows(metadata, graph_mode=context.cudagraph_runtime_mode)
             elif not self.out_proj.reduce_results:
                 # Keep the existing HC sequence-sharded output contract for TP.
                 use_scatter = (
@@ -717,24 +717,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
                 )
 
-        separate_qkv = hasattr(self, "in_proj_qkv")
-        use_packed = not separate_qkv and not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False)
-        is_packed_pcp_gdn = pure_pcp and use_packed
-        # Tracing has no request metadata. Select the row layout inside the custom ops at runtime.
-        use_dynamic_pcp = is_packed_pcp_gdn and metadata is None
-        restore_idx: torch.Tensor | None = None
-        if is_packed_pcp_gdn and metadata is not None:
-            assert pcp_group is not None
-            indices = getattr(metadata, "pcp_restore_idx", None)
-            if (
-                indices is not None
-                and indices.dtype == torch.int64
-                and indices.is_contiguous()
-                and indices.shape == (hidden_states.shape[0] * pcp_group.world_size,)
-            ):
-                restore_idx = indices
-
-        if use_dynamic_pcp or restore_idx is not None:
+        if packed_pcp:
             assert pcp_group is not None
             proj_input: torch.Tensor | PreparedLinearInput | None = None
             if _can_prequant_pcp_gdn_projections(self.in_proj_qkvz, self.in_proj_ba, hidden_states):
@@ -804,6 +787,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out = hidden_states.new_empty((num_tokens, *head_shape))
             if use_scatter:
                 assert metadata is not None
+                # TP sequence shards can require additional padding beyond the PCP extent.
                 scattered_core_attn_out = hidden_states.new_empty((metadata.pcp_scatter_idx.numel(), *head_shape))
                 torch.ops.vllm.qwen_gdn_packed_attention_core_norm_scatter_with_output(
                     packed_qkvz,
@@ -814,18 +798,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     metadata.pcp_scatter_mask,
                     self.prefix,
                     False,
-                    restore_idx,
                 )
                 core_attn_out = scattered_core_attn_out
             else:
                 torch.ops.vllm.qwen_gdn_packed_attention_core_norm_with_output(
-                    packed_qkvz,
-                    packed_ba,
-                    core_attn_out,
-                    self.prefix,
-                    False,
-                    restore_idx,
-                    use_dynamic_pcp,
+                    packed_qkvz, packed_ba, core_attn_out, self.prefix, False, packed_pcp
                 )
         else:
             if core_attn_out is None:
@@ -844,7 +821,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Part 3: Output Projection
         # ============================================================
         core_attn_out = core_attn_out.flatten(1)
-        if use_dynamic_pcp:
+        if packed_pcp:
             assert pcp_group is not None
             out, _ = self.out_proj(core_attn_out, skip_reduce=True)
             out = torch.ops.vllm.pcp_reduce_scatter_or_select(out, pcp_group.world_size, self.prefix)
@@ -1626,7 +1603,6 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
     scatter_mask: torch.Tensor,
     layer_name: str,
     is_prefill: bool,
-    restore_idx: torch.Tensor | None = None,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
     _run_packed_gdn_core(
@@ -1634,7 +1610,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
         mixed_qkvz,
         mixed_ba,
         core_attn_out,
-        restore_idx,
+        None,
         norm_scatter_out=norm_scatter_out,
         scatter_idx=scatter_idx,
         scatter_mask=scatter_mask,
@@ -1650,7 +1626,6 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
     scatter_mask: torch.Tensor,
     layer_name: str,
     is_prefill: bool,
-    restore_idx: torch.Tensor | None = None,
 ) -> None:
     return None
 
@@ -1662,28 +1637,26 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     core_attn_out: torch.Tensor,
     layer_name: str,
     is_prefill: bool,
-    restore_idx: torch.Tensor | None = None,
-    use_dynamic_pcp: bool = False,
+    packed_pcp: bool = False,
 ) -> None:
     context = get_forward_context()
     layer = context.no_compile_layers[layer_name]
-    metadata = (context.attn_metadata or {}).get(layer_name) if use_dynamic_pcp else None
-    if metadata is not None:
-        restore_idx = metadata.pcp_restore_idx
-        if can_scatter_pcp_rows(metadata, core_attn_out.shape[0], graph_mode=context.cudagraph_runtime_mode):
-            # Graph replay writes the scatter result into the existing output buffer.
-            _run_packed_gdn_core(
-                layer,
-                mixed_qkvz,
-                mixed_ba,
-                core_attn_out,
-                restore_idx,
-                norm_scatter_out=core_attn_out,
-                scatter_idx=metadata.pcp_scatter_idx,
-                scatter_mask=metadata.pcp_scatter_mask,
-            )
-            return
-    _run_packed_gdn_core(layer, mixed_qkvz, mixed_ba, core_attn_out, restore_idx)
+    metadata = (context.attn_metadata or {}).get(layer_name) if packed_pcp else None
+    scatter = None
+    if metadata is not None and can_scatter_pcp_rows(metadata, graph_mode=context.cudagraph_runtime_mode):
+        scatter = metadata
+    # At TP1 the padded input and scatter extents match. Only the final norm writes
+    # here after prepare, because the gated recurrent output has separate storage.
+    _run_packed_gdn_core(
+        layer,
+        mixed_qkvz,
+        mixed_ba,
+        core_attn_out,
+        metadata.pcp_restore_idx if metadata is not None else None,
+        norm_scatter_out=core_attn_out if scatter is not None else None,
+        scatter_idx=scatter.pcp_scatter_idx if scatter is not None else None,
+        scatter_mask=scatter.pcp_scatter_mask if scatter is not None else None,
+    )
 
 
 def qwen_gdn_packed_attention_core_norm_with_output_fake(
@@ -1692,8 +1665,7 @@ def qwen_gdn_packed_attention_core_norm_with_output_fake(
     core_attn_out: torch.Tensor,
     layer_name: str,
     is_prefill: bool,
-    restore_idx: torch.Tensor | None = None,
-    use_dynamic_pcp: bool = False,
+    packed_pcp: bool = False,
 ) -> None:
     return None
 

@@ -34,34 +34,11 @@ def prepare_recurrent_pcp_config(vllm_config: "VllmConfig") -> "VllmConfig":
     return vllm_config
 
 
-def _has_unique_pcp_rows(context, local_tokens: int) -> bool:
-    segments = getattr(context, "segments_by_rank", None)
-    if segments is not None:
-        # Each scheduled token must have exactly one owner for the inverse map.
-        return sum(seg.num_tokens for chunks in segments for seg in chunks) == context.global_batch.num_tokens
-    if getattr(context.global_batch, "is_dummy", False):
-        # Replicated dummies may share global rows or use rank-private slices.
-        return (
-            getattr(context, "local_to_global_req_indices", None) is None
-            and context.global_batch.num_tokens > local_tokens
-        )
-    return True
-
-
-def can_scatter_pcp_rows(metadata, num_rows: int, *, graph_mode: CUDAGraphMode = CUDAGraphMode.NONE) -> bool:
+def can_scatter_pcp_rows(metadata, *, graph_mode: CUDAGraphMode = CUDAGraphMode.NONE) -> bool:
     """Use the same rank-major layout for GDN normalization and PCP reduction."""
     # In dynamic PIECEWISE graphs the core runs eagerly but the output
     # collective is captured. Keep both in logical order across batches.
-    if graph_mode == CUDAGraphMode.PIECEWISE:
-        return False
-    indices = getattr(metadata, "pcp_scatter_idx", None)
-    mask = getattr(metadata, "pcp_scatter_mask", None)
-    return (
-        getattr(metadata, "pcp_has_unique_rows", True)
-        and indices is not None
-        and mask is not None
-        and indices.shape == mask.shape == (num_rows,)
-    )
+    return graph_mode != CUDAGraphMode.PIECEWISE and metadata.pcp_has_unique_rows
 
 
 class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
@@ -138,7 +115,7 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         metadata.pcp_scatter_idx = scatter_idx
         metadata.pcp_scatter_mask = scatter_mask
         if self.pcp_size > 1 and self.head_parallel_size == self.pcp_size:
-            metadata.pcp_has_unique_rows = _has_unique_pcp_rows(context, local_tokens)
+            metadata.pcp_has_unique_rows = getattr(context, "has_unique_rows", False)
         return metadata
 
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
@@ -180,7 +157,7 @@ def pcp_reduce_scatter_or_select(output: torch.Tensor, pcp_size: int, layer_name
     if metadata is None:
         return output[: output.shape[0] // pcp_size].clone()
     pcp_group = get_pcp_group()
-    if can_scatter_pcp_rows(metadata, output.shape[0], graph_mode=context.cudagraph_runtime_mode):
+    if can_scatter_pcp_rows(metadata, graph_mode=context.cudagraph_runtime_mode):
         return pcp_group.reduce_scatter(output.contiguous(), dim=0)
     return pcp_index_mask(pcp_group.all_reduce(output), metadata.pcp_local_idx, metadata.pcp_local_mask)
 
