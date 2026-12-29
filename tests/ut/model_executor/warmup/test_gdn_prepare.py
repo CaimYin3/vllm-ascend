@@ -296,15 +296,16 @@ def assert_compile_metadata_matches_runtime_launches(owner, keys, tokens_to_chec
         assert launch["num_tokens"] == tokens
 
 
-@pytest.mark.parametrize("pcp", [False, True])
-def test_builder_registers_packed_prepare_for_opted_in_layer(pcp, monkeypatch):
-    model = layer()
+@pytest.mark.parametrize("tp,pcp", [(2, 1), (1, 2), (2, 2)])
+def test_builder_registers_packed_prepare_for_opted_in_layer(tp, pcp, monkeypatch):
+    model = layer(tp=tp * pcp)
     model.use_packed_gdn = True
+    model.vllm_config.parallel_config.tensor_parallel_size = tp
+    model.vllm_config.parallel_config.prefill_context_parallel_size = pcp
     builder_cls = builders.AscendGDNAttentionMetadataBuilder
-    if pcp:
-        model.vllm_config.parallel_config.prefill_context_parallel_size = 2
-        model.out_proj.pcp_group = SimpleNamespace(world_size=2)
-        builder_cls = builders.AscendGDNPCPHostMetadataBuilder
+    if pcp > 1:
+        model.out_proj.pcp_group = SimpleNamespace(world_size=pcp)
+        builder_cls = builders.AscendGDNPCPHostMetadataBuilder if tp == 1 else builders.AscendGDNPCPMetadataBuilder
         monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     worker, registry = worker_for_layers(model)
     with (
@@ -313,10 +314,11 @@ def test_builder_registers_packed_prepare_for_opted_in_layer(pcp, monkeypatch):
         registry.activate(),
     ):
         build_metadata(worker.vllm_config, ["0"], builder_cls)
-    if pcp:
-        packed_register.assert_called_once_with(descriptor(maximum=8192), pcp=True)
+    expected = descriptor(tp=tp * pcp, maximum=4096 * pcp)
+    if tp == 1 and pcp > 1:
+        packed_register.assert_called_once_with(expected, pcp=True)
     else:
-        packed_register.assert_called_once_with(descriptor())
+        packed_register.assert_called_once_with(expected)
     shared_register.assert_not_called()
 
 
@@ -373,17 +375,19 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(
     model.out_proj.reduce_results = True
     owner = ops.GdnPrepareKernel()
     worker, registry = worker_for_layers(model)
-
     tp_group = SimpleNamespace(world_size=tp, rank_in_group=tp_rank)
     pcp_group = SimpleNamespace(world_size=pcp, rank_in_group=pcp_rank)
+    combined_group = SimpleNamespace(world_size=tp * pcp) if tp > 1 else None
 
     def projection(*args, **kwargs):
         return SimpleNamespace(
             weight=SimpleNamespace(data=torch.empty(1, 1)),
             params_dtype=torch.bfloat16,
             pcp_group=pcp_group,
+            head_parallel_group=kwargs.get("head_parallel_group"),
         )
 
+    monkeypatch.setattr(gdn, "get_pcp_group", lambda: pcp_group)
     monkeypatch.setattr(head_parallel, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(head_parallel, "get_pcp_group", lambda: pcp_group)
     for name in ("HeadParallelColumnLinear", "HeadParallelMergedColumnLinear", "HeadParallelRowLinear"):
@@ -393,7 +397,8 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(
     monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: pcp_group)
     with registry.activate():
         assert len(registry) == 0
-        gdn.shard_gdn_heads_over_pcp(model, parallel)
+        gdn.shard_gdn_heads_over_pcp(model, parallel, head_parallel_group=combined_group)
+        assert model.out_proj.head_parallel_group is (pcp_group if tp == 1 else combined_group)
         assert len(registry) == 0
     assert model.tp_size == tp * pcp
     assert model.tp_rank == head_rank
