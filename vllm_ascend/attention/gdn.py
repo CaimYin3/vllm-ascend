@@ -835,6 +835,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 scatter_mask=metadata.pcp_scatter_mask,
             )
         elif getattr(self, "_ascend_checkpoint_chunk32", False) and self._exports_checkpoints:
+            metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
             out = project_checkpoint_output(self.out_proj, core_attn_out, metadata)
         else:
             out, _ = self.out_proj(core_attn_out)

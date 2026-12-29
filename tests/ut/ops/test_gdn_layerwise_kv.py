@@ -194,6 +194,29 @@ def test_a2_qwen4_decoder_scatters_without_layer_metadata(monkeypatch, metadata)
     assert result is scatter.return_value
 
 
+def test_non_pcp_gdn_preserves_checkpoint_projection_boundary():
+    model = _GDNForwardWrapper()
+    model._ascend_checkpoint_chunk32 = True
+    model._exports_checkpoints = True
+    metadata = SimpleNamespace(checkpoint=SimpleNamespace(offsets=[64]), num_decodes=0, num_spec_decodes=0)
+    context = SimpleNamespace(attn_metadata={model.prefix: metadata})
+    hidden = torch.arange(150, dtype=torch.float32).view(75, 2)
+
+    with (
+        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=context),
+        patch.object(
+            torch.ops.vllm,
+            "qwen_gdn_attention_core_norm_with_output",
+            side_effect=lambda qkv, _b, _a, _z, out, *_: out.copy_(qkv.view_as(out)),
+        ),
+        patch.object(model.out_proj, "forward", wraps=model.out_proj.forward) as project,
+    ):
+        result = model(hidden)
+
+    assert [call.args[0].shape[0] for call in project.call_args_list] == [64, 11]
+    torch.testing.assert_close(result, hidden)
+
+
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     model = _GDNForwardWrapper()
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
