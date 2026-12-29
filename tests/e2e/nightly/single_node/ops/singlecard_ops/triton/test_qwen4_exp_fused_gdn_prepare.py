@@ -74,9 +74,20 @@ def test_fused_gdn_prepare(num_tokens, qkv_width, num_v_heads, dtype, strided):
         assert core_attn_out is supplied_out
 
 
-@pytest.mark.parametrize("dtype,tol", [(torch.float16, 2**-9), (torch.bfloat16, 2**-6)])
+def _assert_norm_close(actual, expected, valid=None):
+    if valid is not None:
+        assert torch.count_nonzero(actual[~valid]) == 0
+        actual, expected = actual[valid], expected[valid]
+    tol, limit = {torch.float16: (2**-9, 0.1), torch.bfloat16: (2**-6, 1.0)}[expected.dtype]
+    torch.testing.assert_close(actual, expected, rtol=tol, atol=tol)
+    if actual.numel():
+        max_abs_error = (actual.float() - expected.float()).abs().max().item()
+        assert max_abs_error <= limit
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("activation", ["swish", "sigmoid"])
-def test_gdn_layer_norm_scatter(dtype, tol, activation):
+def test_gdn_layer_norm_scatter(dtype, activation):
     torch.manual_seed(1)
     x = torch.randn(5, 3, 128, device="npu", dtype=dtype)
     z = torch.randn(5, 4, 128, device="npu", dtype=dtype)[:, 1:]
@@ -93,7 +104,7 @@ def test_gdn_layer_norm_scatter(dtype, tol, activation):
     out = torch.empty_like(expected, device="npu")
     actual = gdn_layer_norm_scatter_npu(x, z, weight, eps, indices, valid, activation=activation, out=out)
     assert actual is out
-    torch.testing.assert_close(actual.cpu(), expected, rtol=tol, atol=tol)
+    _assert_norm_close(actual.cpu(), expected, valid.cpu())
 
 
 def test_gdn_layer_norm_rejects_truncated_rank_ordered_z():
@@ -109,17 +120,17 @@ def test_gdn_layer_norm_rejects_truncated_rank_ordered_z():
 
 
 @pytest.mark.parametrize(
-    "heads,dtype,activation,tol,rank_ordered_z",
+    "heads,dtype,activation,rank_ordered_z",
     [
-        (16, torch.bfloat16, "swish", 2**-6, True),
-        (8, torch.float16, "sigmoid", 2**-9, True),
-        (12, torch.bfloat16, "swish", 2**-6, True),
-        (24, torch.bfloat16, "swish", 2**-6, True),
-        (12, torch.float16, "sigmoid", 2**-9, False),
-        (24, torch.float16, "sigmoid", 2**-9, False),
+        (16, torch.bfloat16, "swish", True),
+        (8, torch.float16, "sigmoid", True),
+        (12, torch.bfloat16, "swish", True),
+        (24, torch.bfloat16, "swish", True),
+        (12, torch.float16, "sigmoid", False),
+        (24, torch.float16, "sigmoid", False),
     ],
 )
-def test_gdn_layer_norm_scatter_packed_rows_with_padding(heads, dtype, activation, tol, rank_ordered_z):
+def test_gdn_layer_norm_scatter_packed_rows_with_padding(heads, dtype, activation, rank_ordered_z):
     # The first tile mixes valid and padded rows. The last tile has one live row.
     torch.manual_seed(5)
     rows, dim = 513, 128
@@ -148,9 +159,7 @@ def test_gdn_layer_norm_scatter_packed_rows_with_padding(heads, dtype, activatio
     norm = xf * (xf.square().mean(dim=-1, keepdim=True) + 1e-6).rsqrt() * weight.cpu().float()
     expected = torch.zeros((rows, heads, dim), dtype=dtype)
     expected[restore] = (norm * (zf.sigmoid() if activation == "sigmoid" else torch.nn.functional.silu(zf))).to(dtype)
-    result = actual.cpu()
-    torch.testing.assert_close(result[~valid], expected[~valid], rtol=0, atol=0)
-    torch.testing.assert_close(result[valid], expected[valid], rtol=tol, atol=tol)
+    _assert_norm_close(actual.cpu(), expected, valid)
 
 
 @pytest.mark.parametrize(
@@ -178,7 +187,7 @@ def test_gdn_layer_norm_long_pcp_prefill(heads, qkv_width, rank_ordered_z, scatt
     expected = norm * torch.nn.functional.silu(gate[restore] if rank_ordered_z else gate)
     if indices is not None:
         expected = expected[indices.cpu()]
-    torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=2**-6, atol=2**-6)
+    _assert_norm_close(actual.cpu(), expected.to(x.dtype))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -200,10 +209,10 @@ def test_fused_gdn_prepare_with_pcp_restore_idx(dtype):
     torch.testing.assert_close(core, torch.zeros_like(core), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("dtype,tol", [(torch.float16, 2**-9), (torch.bfloat16, 2**-6)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("activation", ["swish", "sigmoid"])
 @pytest.mark.parametrize("scatter_output", [True, False])
-def test_gdn_layer_norm_scatter_rank_ordered_z(dtype, tol, activation, scatter_output):
+def test_gdn_layer_norm_scatter_rank_ordered_z(dtype, activation, scatter_output):
     torch.manual_seed(3)
     device, eps = "npu", 1e-6
     restore_idx = torch.tensor([0, 3, 1, 4, 5], dtype=torch.int64, device=device)
@@ -229,4 +238,4 @@ def test_gdn_layer_norm_scatter_rank_ordered_z(dtype, tol, activation, scatter_o
         actual = gdn_layer_norm_scatter_npu(
             x, z_rank_major, weight, eps, None, None, activation=activation, restore_idx=restore_idx
         )
-    torch.testing.assert_close(actual.cpu(), expected, rtol=tol, atol=tol)
+    _assert_norm_close(actual.cpu(), expected, scatter_valid.cpu() if scatter_output else None)

@@ -1696,7 +1696,16 @@ class AscendGDNPCPBackend(AscendGDNAttentionBackend):
     def get_builder_cls() -> type[AscendGDNAttentionMetadataBuilder]:
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 
-        if get_tp_group().world_size == 1 and AscendGatedDeltaNetAttention._supports_host_metadata_prefill():
+        # Only BF16 can use fused prefill. The Triton fallback needs device
+        # chunk indices shared across layers even when the fused op is installed.
+        config = get_current_vllm_config_or_none()
+        if (
+            config is not None
+            and config.model_config is not None
+            and config.model_config.dtype == torch.bfloat16
+            and get_tp_group().world_size == 1
+            and AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
+        ):
             return AscendGDNPCPHostMetadataBuilder
         return AscendGDNPCPMetadataBuilder
 
